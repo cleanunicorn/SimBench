@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -13,10 +14,36 @@ import jsonschema
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
-MODEL_NAME = "gpt-4o"
+MODEL_NAME = os.environ.get("SIMBENCH_JUDGE_MODEL") or os.environ.get("OPENAI_MODEL") or "gpt-4o"
 JUDGE_SCHEMA_PATH = Path(__file__).resolve().parent / "judge_output.schema.json"
 DEFAULT_DATA_ROOT = Path("data/simbench")
 JUDGE_CACHE_VERSION = "judge_prompt_v1"
+
+# Response format mode: "json_schema" (OpenAI strict), "json_object" (most local servers), "none".
+# "auto" picks json_schema for api.openai.com, json_object otherwise.
+RESPONSE_FORMAT_MODE = os.environ.get("SIMBENCH_JUDGE_RESPONSE_FORMAT", "auto").lower()
+
+
+def _looks_like_format_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(s in msg for s in ("response_format", "json_schema", "response format", "unsupported", "invalid"))
+
+
+def _resolve_response_format(schema: dict[str, Any], base_url: str | None) -> dict[str, Any] | None:
+    mode = RESPONSE_FORMAT_MODE
+    if mode == "auto":
+        if base_url and "api.openai.com" not in base_url:
+            mode = "json_object"
+        else:
+            mode = "json_schema"
+    if mode == "json_schema":
+        return {
+            "type": "json_schema",
+            "json_schema": {"name": "judge_output", "strict": True, "schema": schema},
+        }
+    if mode == "json_object":
+        return {"type": "json_object"}
+    return None
 
 SYSTEM_PROMPT = (
     "You are a critical evaluator of plan quality with respect to user personas (Sims). "
@@ -336,38 +363,87 @@ async def judge_plan(
     all_sims: list[dict[str, Any]],
     plan: dict[str, Any],
     model_name: str = MODEL_NAME,
+    base_url: str | None = None,
+    api_key: str | None = None,
 ) -> dict[str, Any]:
     load_dotenv()
     prompt = build_prompt(task, active_sims, all_sims, plan)
     schema = load_schema()
-    client = AsyncOpenAI()
-    try:
-        response = await client.chat.completions.create(
-            model=model_name,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.0,
-            max_tokens=1800,
-            response_format={
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "judge_output",
-                    "strict": True,
-                    "schema": schema,
-                },
-            },
-        )
 
-        text = response.choices[0].message.content
+    resolved_base_url = base_url or os.environ.get("OPENAI_BASE_URL") or os.environ.get("OPENAI_API_BASE")
+    resolved_api_key = api_key or os.environ.get("OPENAI_API_KEY") or "not-needed"
+
+    client_kwargs: dict[str, Any] = {"api_key": resolved_api_key}
+    if resolved_base_url:
+        client_kwargs["base_url"] = resolved_base_url
+    client = AsyncOpenAI(**client_kwargs)
+
+    max_tokens = int(os.environ.get("SIMBENCH_JUDGE_MAX_TOKENS", "4096"))
+    disable_thinking_env = os.environ.get("SIMBENCH_JUDGE_DISABLE_THINKING", "auto").lower()
+    if disable_thinking_env == "auto":
+        disable_thinking = bool(resolved_base_url and "api.openai.com" not in resolved_base_url)
+    else:
+        disable_thinking = disable_thinking_env in ("1", "true", "yes")
+
+    system_content = SYSTEM_PROMPT
+    if disable_thinking:
+        # Qwen3 / DeepSeek-R1-style toggle. Harmless on other models.
+        system_content = system_content + " /no_think"
+
+    request_kwargs: dict[str, Any] = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": system_content},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.0,
+        "max_tokens": max_tokens,
+    }
+    if disable_thinking:
+        # llama.cpp / vLLM honor this; OpenAI ignores unknown extra_body.
+        request_kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+    response_format = _resolve_response_format(schema, resolved_base_url)
+    if response_format is not None:
+        request_kwargs["response_format"] = response_format
+
+    try:
+        try:
+            response = await client.chat.completions.create(**request_kwargs)
+        except Exception as exc:
+            # Local servers often reject json_schema. Retry with json_object, then no format.
+            if "response_format" in request_kwargs and _looks_like_format_error(exc):
+                request_kwargs["response_format"] = {"type": "json_object"}
+                try:
+                    response = await client.chat.completions.create(**request_kwargs)
+                except Exception as exc2:
+                    if _looks_like_format_error(exc2):
+                        request_kwargs.pop("response_format", None)
+                        response = await client.chat.completions.create(**request_kwargs)
+                    else:
+                        raise
+            else:
+                raise
+
+        msg = response.choices[0].message
+        text = msg.content
+        if not (isinstance(text, str) and text.strip()):
+            # Reasoning models may stash output in reasoning_content.
+            reasoning = getattr(msg, "reasoning_content", None) or (
+                msg.model_dump().get("reasoning_content") if hasattr(msg, "model_dump") else None
+            )
+            if isinstance(reasoning, str) and reasoning.strip():
+                text = reasoning
         if isinstance(text, str) and text.strip():
             json_text = _extract_json_object(text)
             result = json.loads(json_text)
         else:
-            parsed = getattr(response.choices[0].message, "parsed", None)
+            parsed = getattr(msg, "parsed", None)
             if parsed is None:
-                raise ValueError("Judge response did not include structured JSON content")
+                finish = response.choices[0].finish_reason
+                raise ValueError(
+                    f"Judge response did not include structured JSON content (finish_reason={finish}). "
+                    "If using a reasoning model, set SIMBENCH_JUDGE_DISABLE_THINKING=1 or raise SIMBENCH_JUDGE_MAX_TOKENS."
+                )
             result = parsed
         result = _normalize_judge_scores(result)
         validate_judge_output(result)
@@ -426,6 +502,9 @@ async def run_gold_self_validation(
     data_root: Path = DEFAULT_DATA_ROOT,
     sims_dir: Path | None = None,
     threshold: float = 0.8,
+    model_name: str = MODEL_NAME,
+    base_url: str | None = None,
+    api_key: str | None = None,
 ) -> list[dict[str, Any]]:
     if sims_dir is None:
         sims_dir = data_root / "users"
@@ -462,7 +541,10 @@ async def run_gold_self_validation(
             plan = json.load(f)
 
         active, all_sims = collect_all_sims(task, sims_dir)
-        judged = await judge_plan(task, active, all_sims, plan)
+        judged = await judge_plan(
+            task, active, all_sims, plan,
+            model_name=model_name, base_url=base_url, api_key=api_key,
+        )
         passed = judged["PA"] > threshold and judged["IS"] > threshold
 
         results.append(
@@ -485,6 +567,9 @@ async def main() -> None:
     parser.add_argument("--plan", help="Path to the plan JSON file.")
     parser.add_argument("--self-validate", action="store_true", help="Run required self-validation on the 3 gold plans.")
     parser.add_argument("--threshold", type=float, default=0.8, help="Pass threshold for self-validation.")
+    parser.add_argument("--model", default=MODEL_NAME, help="Model name (env: SIMBENCH_JUDGE_MODEL / OPENAI_MODEL).")
+    parser.add_argument("--base-url", default=None, help="OpenAI-compatible base URL, e.g. http://localhost:11434/v1 (Ollama), http://localhost:8000/v1 (vLLM). Env: OPENAI_BASE_URL.")
+    parser.add_argument("--api-key", default=None, help="API key. Local servers usually accept any value. Env: OPENAI_API_KEY.")
     args = parser.parse_args()
 
     if args.self_validate:
@@ -492,6 +577,9 @@ async def main() -> None:
             data_root=DEFAULT_DATA_ROOT,
             sims_dir=Path(args.sims_dir),
             threshold=args.threshold,
+            model_name=args.model,
+            base_url=args.base_url,
+            api_key=args.api_key,
         )
         print(json.dumps(rows, indent=2))
         if not all(r["passed"] for r in rows):
@@ -507,7 +595,15 @@ async def main() -> None:
         plan = json.load(file)
 
     active_sims, all_sims = collect_all_sims(task, Path(args.sims_dir))
-    result = await judge_plan(task, active_sims, all_sims, plan)
+    result = await judge_plan(
+        task,
+        active_sims,
+        all_sims,
+        plan,
+        model_name=args.model,
+        base_url=args.base_url,
+        api_key=args.api_key,
+    )
     print(json.dumps(result, indent=2))
 
 

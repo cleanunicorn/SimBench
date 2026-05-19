@@ -136,7 +136,7 @@ SimBench uses two tiers of metrics:
 - **PA** (Preference Adherence): how well the plan satisfies the active Sims' priorities and constraints
 - **IS** (Interference Score): whether inactive Sim preferences inappropriately leaked into the plan
 
-The Tier 2 judge uses OpenAI's API and requires an `OPENAI_API_KEY`.
+The Tier 2 judge speaks the OpenAI Chat Completions API. By default it hits OpenAI (`OPENAI_API_KEY` required), but any OpenAI-compatible server works — Ollama, vLLM, llama.cpp, LM Studio, text-generation-webui, etc. See [Local LLMs](#local-llms-openai-compatible) below.
 
 ---
 
@@ -175,6 +175,47 @@ python -m evaluation.llm_judge \
 ```bash
 python -m evaluation.sanity_check
 ```
+
+---
+
+## Local LLMs (OpenAI-compatible)
+
+The Tier 2 judge can target any server that implements the OpenAI Chat Completions API. Point it at the server with `--base-url` (or `OPENAI_BASE_URL`) and pick the model with `--model` (or `SIMBENCH_JUDGE_MODEL` / `OPENAI_MODEL`). Most local servers ignore the API key, but the OpenAI SDK requires one — pass any non-empty string.
+
+**Ollama** (`ollama serve`, default port 11434):
+
+```bash
+export OPENAI_BASE_URL=http://localhost:11434/v1
+export OPENAI_API_KEY=ollama
+export SIMBENCH_JUDGE_MODEL=llama3.1:70b-instruct
+python -m evaluation.llm_judge --task ... --plan ... --sims-dir data/simbench/users
+```
+
+**vLLM** (`vllm serve <model> --port 8000`):
+
+```bash
+python -m evaluation.llm_judge \
+  --base-url http://localhost:8000/v1 \
+  --api-key dummy \
+  --model meta-llama/Llama-3.1-70B-Instruct \
+  --task ... --plan ... --sims-dir data/simbench/users
+```
+
+**llama.cpp** (`llama-server -m model.gguf --port 8080`):
+
+```bash
+export OPENAI_BASE_URL=http://localhost:8080/v1
+export OPENAI_API_KEY=local
+export SIMBENCH_JUDGE_MODEL=local
+```
+
+**LM Studio / text-generation-webui / TGI**: same pattern — set `OPENAI_BASE_URL` to the server's `/v1` endpoint.
+
+### Structured output
+
+OpenAI's strict `json_schema` response format isn't supported by most local servers. The judge auto-detects this: when `--base-url` points anywhere other than `api.openai.com`, it falls back to `{"type": "json_object"}`. If that also fails it retries with no `response_format` constraint and parses the JSON object from the model's text output. Override the mode with `SIMBENCH_JUDGE_RESPONSE_FORMAT=json_schema|json_object|none|auto`.
+
+For best results on a local model, pick one trained for JSON / tool-use (Llama 3.1 Instruct, Qwen2.5, Mistral-Nemo-Instruct, Hermes-3, etc.). Smaller / non-instruct models often fail schema validation.
 
 ---
 
